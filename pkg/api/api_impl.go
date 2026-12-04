@@ -1091,6 +1091,115 @@ func (ctx *internalContext) Rebuild() BuildResult {
 	return ctx.rebuild().result
 }
 
+// rebuildForWatch runs a rebuild on behalf of a watcher batch. If the build
+// ends up canceled, it neither commits new watch data nor publishes output,
+// while still retaining every cache it populated. Keeping the previous watch
+// snapshot lets the watcher re-detect any file event the canceled build may
+// have raced with and converge on the next poll.
+func (ctx *internalContext) rebuildForWatch() rebuildState {
+	ctx.mutex.Lock()
+
+	// Ignore disposed contexts
+	if ctx.didDispose {
+		ctx.mutex.Unlock()
+		return rebuildState{canceled: true}
+	}
+
+	// If there's already an active build, just return that build's result.
+	// The watcher serializes its own builds, so this is typically a build
+	// started by "Rebuild()" or the dev server.
+	if build := ctx.activeBuild; build != nil {
+		ctx.mutex.Unlock()
+		build.waitGroup.Wait()
+		return build.state
+	}
+
+	build := &buildInProgress{}
+	build.waitGroup.Add(1)
+	ctx.activeBuild = build
+	args := ctx.args
+	handler := ctx.handler
+	oldHashes := ctx.latestHashes
+	args.options.CancelFlag = &build.cancel
+	ctx.mutex.Unlock()
+
+	var newHashes map[string]string
+	build.state, newHashes = rebuildImpl(args, oldHashes)
+	if handler != nil {
+		handler.broadcastBuildResult(build.state.result, newHashes)
+	}
+
+	skipPublish := build.state.canceled
+	if !skipPublish {
+		// Committing new watch data bumps the watcher generation. The
+		// watcher compares its batch generation against this new one to
+		// decide whether the result is still fresh.
+		ctx.watcher.setWatchData(build.state.watchData)
+	}
+
+	recentBuild := &build.state.result
+	ctx.mutex.Lock()
+	ctx.activeBuild = nil
+	if !skipPublish {
+		ctx.recentBuild = recentBuild
+		ctx.latestHashes = newHashes
+	}
+	ctx.mutex.Unlock()
+
+	if !skipPublish {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			ctx.mutex.Lock()
+			if ctx.recentBuild == recentBuild {
+				ctx.recentBuild = nil
+			}
+			ctx.mutex.Unlock()
+		}()
+	}
+
+	build.waitGroup.Done()
+	return build.state
+}
+
+// runWatchBuild executes one watch-triggered rebuild for the current batch.
+// It maps the build's terminal state onto the observable WatchBuildResult
+// kinds:
+//
+//   - A canceled build is reported as WatchBuildCanceled. The caches it
+//     populated are retained (they are content-addressed and never removed),
+//     but its watch data is not committed so the watcher keeps scanning the
+//     previous snapshot and can detect any event the cancel may have missed.
+//   - A completed build with errors is WatchBuildFailure; its watch data is
+//     still committed so that edits to the files involved in the error are
+//     noticed.
+//   - A completed build without errors is WatchBuildSuccess.
+//
+// The watcher itself decides whether the returned outcome is still fresh
+// enough to publish. A stale outcome triggers a controlled full recovery
+// rebuild instead of being delivered to observers.
+func (ctx *internalContext) runWatchBuild() WatchBuildResult {
+	state := ctx.rebuildForWatch()
+
+	// A disposed context has no trustworthy result. Treat this as a
+	// cancellation; the watcher is being stopped and will not publish it.
+	if state.canceled {
+		return WatchBuildResult{Kind: WatchBuildCanceled}
+	}
+
+	// Record the generation reached after this build's own commit. The
+	// watcher treats any strictly newer generation as evidence that a
+	// concurrent build superseded this result.
+	outcome := WatchBuildResult{committedGeneration: ctx.watcher.currentGeneration()}
+	if len(state.result.Errors) > 0 {
+		outcome.Kind = WatchBuildFailure
+		outcome.Result = state.result
+	} else {
+		outcome.Kind = WatchBuildSuccess
+		outcome.Result = state.result
+	}
+	return outcome
+}
+
 func (ctx *internalContext) Watch(options WatchOptions) error {
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
@@ -1111,8 +1220,8 @@ func (ctx *internalContext) Watch(options WatchOptions) error {
 		shouldLog: logLevel == logger.LevelInfo || logLevel == logger.LevelDebug || logLevel == logger.LevelVerbose,
 		useColor:  ctx.args.logOptions.Color,
 		pathStyle: ctx.args.logOptions.PathStyle,
-		rebuild: func() fs.WatchData {
-			return ctx.rebuild().watchData
+		rebuild: func() WatchBuildResult {
+			return ctx.runWatchBuild()
 		},
 		delayInMS: time.Duration(options.Delay),
 	}
@@ -1483,6 +1592,12 @@ type rebuildState struct {
 	result    BuildResult
 	watchData fs.WatchData
 	options   config.Options
+
+	// canceled is true when this build was cut short by its cancel flag. A
+	// canceled build still runs to a stopping point and any caches it
+	// populated are retained, but its output is considered untrusted and is
+	// only published if it still represents the newest file system state.
+	canceled bool
 }
 
 func rebuildImpl(args rebuildArgs, oldHashes map[string]string) (rebuildState, map[string]string) {
@@ -1702,6 +1817,7 @@ func rebuildImpl(args rebuildArgs, oldHashes map[string]string) (rebuildState, m
 		result:    result,
 		options:   args.options,
 		watchData: watchData,
+		canceled:  args.options.CancelFlag.DidCancel(),
 	}, newHashes
 }
 
