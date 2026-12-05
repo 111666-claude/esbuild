@@ -1709,7 +1709,7 @@ func rebuildImpl(args rebuildArgs, oldHashes map[string]string) (rebuildState, m
 // Transform API
 
 func transformImpl(input string, transformOpts TransformOptions) TransformResult {
-	log := logger.NewStderrLog(logger.OutputOptions{
+	baseLog := logger.NewStderrLog(logger.OutputOptions{
 		IncludeSource: true,
 		MessageLimit:  transformOpts.LogLimit,
 		Color:         validateColor(transformOpts.Color),
@@ -1718,6 +1718,11 @@ func transformImpl(input string, transformOpts TransformOptions) TransformResult
 		PathStyle:     extractPathStyle(transformOpts.AbsPaths, LogAbsPath),
 		Overrides:     validateLogOverrides(transformOpts.LogOverride),
 	})
+	// Collapse exact duplicate diagnostics so a recoverable syntax error is
+	// reported once, at its first real location. The transform itself runs as
+	// a transaction (see the commit gate below) and keeps all per-request AST
+	// and symbol-table state local to this call.
+	log := dedupTransformLog(baseLog)
 	caches := cache.MakeCacheSet()
 
 	// Apply default values
@@ -1836,11 +1841,7 @@ func transformImpl(input string, transformOpts TransformOptions) TransformResult
 		timer.Log(log)
 	}
 
-	// Return the results
-	var code []byte
-	var sourceMap []byte
-	var legalComments []byte
-
+	// Select the shortest output path as the primary JavaScript file.
 	var shortestAbsPath string
 	for _, result := range results {
 		if shortestAbsPath == "" || len(result.AbsPath) < len(shortestAbsPath) {
@@ -1848,15 +1849,41 @@ func transformImpl(input string, transformOpts TransformOptions) TransformResult
 		}
 	}
 
-	// Unpack the JavaScript file, the source map file, and the legal comments file
-	for _, result := range results {
-		switch result.AbsPath {
-		case shortestAbsPath:
-			code = result.Contents
-		case shortestAbsPath + ".map":
-			sourceMap = result.Contents
-		case shortestAbsPath + ".LEGAL.txt":
-			legalComments = result.Contents
+	// Commit the transaction. The scan/compile phases above worked on private
+	// ASTs and output buffers, but Compile/Link can still add diagnostics
+	// after the earlier error check (for example while printing or finalizing
+	// source maps). Mirror the build API's commit rule: unpack and return the
+	// generated code, map and legal comments only when the whole file is
+	// error-free and every source map closes as a valid document. On failure
+	// the working set is discarded, so an AST that was already rewritten for
+	// the early part of the file (decorator lowering, target downgrade, JSX)
+	// can never be printed as output, and a source map referencing the
+	// original positions is never committed either.
+	var code []byte
+	var sourceMap []byte
+	var legalComments []byte
+	if !log.HasErrors() {
+		// Unpack the JavaScript file, the source map file, and the legal
+		// comments file.
+		for _, result := range results {
+			switch result.AbsPath {
+			case shortestAbsPath:
+				code = result.Contents
+			case shortestAbsPath + ".map":
+				sourceMap = result.Contents
+			case shortestAbsPath + ".LEGAL.txt":
+				legalComments = result.Contents
+			}
+		}
+
+		if !generatedSourceMapsCanClose(code, sourceMap) {
+			// This is a defensive check: esbuild's own source-map encoder always
+			// produces a closed map. If the final map cannot be parsed, abort
+			// the transaction instead of committing an unclosed map.
+			log.AddError(nil, logger.Range{}, "Internal error: generated source map could not be closed")
+			code = nil
+			sourceMap = nil
+			legalComments = nil
 		}
 	}
 

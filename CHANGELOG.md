@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Make the `transform` API commit its output only after the whole file succeeds
+
+    When transforming a TypeScript or JSX file that uses decorators or a target-version downgrade, parsing and lowering rewrite the AST as the file is read. If a later part of the file then fails (a recoverable syntax error, an unsupported target feature, or a source-map finalization problem), the already-rewritten early part must not continue into printing and the source map must not be returned referencing the original positions. The transform pipeline now runs as a transaction: the generated code, source map and legal comments are committed to the result only when the entire file is error-free and every generated source map closes as a valid document. A failed transform returns empty output, exact duplicate diagnostics are collapsed so a recoverable error is reported once at its first real location, and all per-request AST, symbol-table and cache state is local to the call and released when it returns, so repeated and concurrent transforms (including after a failure or cancellation) keep working without leaving half-updated state.
+
 * Allow `es2026` as a target in `tsconfig.json`
 
     TypeScript is [adding `es2026`](https://github.com/microsoft/TypeScript/issues/63704) as a compilation target, so esbuild now supports this in the `target` field of `tsconfig.json` files, such as in the following configuration file:
