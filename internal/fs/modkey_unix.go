@@ -30,12 +30,27 @@ func modKey(path string) (ModKey, error) {
 		return ModKey{}, modKeyUnusable
 	}
 
-	return ModKey{
+	result := ModKey{
 		inode:      stat.Ino,
 		size:       stat.Size,
 		mtime_sec:  int64(stat.Mtim.Sec),
 		mtime_nsec: int64(stat.Mtim.Nsec),
 		mode:       uint32(stat.Mode),
 		uid:        stat.Uid,
-	}, nil
+	}
+
+	// "stat" above follows symbolic links, so its metadata describes the link
+	// target. If this path is itself a symlink, also record the link's own
+	// metadata from "lstat". Repointing the link changes this metadata even if
+	// the new target reports an identical "stat" result, which keeps cached file
+	// contents from going stale when a symlink is swapped between two targets.
+	linkStat := unix.Stat_t{}
+	if err := unix.Lstat(path, &linkStat); err == nil && (linkStat.Mode&unix.S_IFMT) == unix.S_IFLNK {
+		result.symlink = true
+		result.symlinkInode = linkStat.Ino
+		result.symlinkMode = uint32(linkStat.Mode)
+		result.symlinkMtime = linkStat.Mtim.Sec
+	}
+
+	return result, nil
 }

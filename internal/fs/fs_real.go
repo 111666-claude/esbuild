@@ -172,7 +172,10 @@ func (fs *realFS) ReadDirectory(dir string) (entries DirEntries, canonicalError 
 		if canonicalError != nil {
 			state = stateDirUnreadable
 		}
-		entries.accessedEntries = &accessedEntries{wasPresent: make(map[string]bool)}
+		entries.accessedEntries = &accessedEntries{
+			wasPresent:     make(map[string]bool),
+			symlinkTargets: make(map[string]string),
+		}
 		fs.watchData[dir] = privateWatchData{
 			accessedEntries: entries.accessedEntries,
 			state:           state,
@@ -446,6 +449,27 @@ func (fs *realFS) kind(dir string, base string) (symlink string, kind EntryKind)
 	return
 }
 
+// If the given path is a symbolic link, this returns its fully-resolved link
+// target and true, matching what "kind" stores on an "Entry". If it is not a
+// symbolic link, or its metadata cannot be read, this returns the empty string
+// and false. It is used by watch mode to notice when a symbolic link is
+// repointed without being renamed or removed.
+func (fs *realFS) readlinkIfSymlink(entryPath string) (string, bool) {
+	BeforeFileOpen()
+	defer AfterFileClose()
+	info, err := os.Lstat(entryPath)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return "", false
+	}
+	// Resolve the link the same way "kind" does so the recorded and re-checked
+	// targets are comparable regardless of relative versus absolute links.
+	target, err := fs.fp.evalSymlinks(entryPath)
+	if err != nil {
+		return "", false
+	}
+	return target, true
+}
+
 func (fs *realFS) WatchData() WatchData {
 	paths := make(map[string]func() string)
 
@@ -485,6 +509,10 @@ func (fs *realFS) WatchData() WatchData {
 				}
 				data.accessedEntries.mutex.Lock()
 				defer data.accessedEntries.mutex.Unlock()
+				lookup := make(map[string]string, len(names))
+				for _, name := range names {
+					lookup[strings.ToLower(name)] = name
+				}
 				if allEntries := data.accessedEntries.allEntries; allEntries != nil {
 					// Check all entries
 					if len(names) != len(allEntries) {
@@ -498,14 +526,25 @@ func (fs *realFS) WatchData() WatchData {
 					}
 				} else {
 					// Check individual entries
-					lookup := make(map[string]string, len(names))
-					for _, name := range names {
-						lookup[strings.ToLower(name)] = name
-					}
 					for name, wasPresent := range data.accessedEntries.wasPresent {
 						if originalName, isPresent := lookup[name]; wasPresent != isPresent {
 							return fs.Join(path, originalName)
 						}
+					}
+				}
+
+				// Check that any symbolic links observed during the build still
+				// point at the same target. The entry name and its presence may be
+				// unchanged even after a link is repointed, which the checks above
+				// would miss, but resolution through the link would now produce
+				// different files.
+				for name, oldTarget := range data.accessedEntries.symlinkTargets {
+					originalName, isPresent := lookup[strings.ToLower(name)]
+					if !isPresent {
+						continue // Presence change is already handled above
+					}
+					if target, ok := fs.readlinkIfSymlink(fs.Join(path, originalName)); ok && target != oldTarget {
+						return fs.Join(path, originalName)
 					}
 				}
 				return ""

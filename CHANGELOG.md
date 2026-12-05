@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Detect repointed symbolic links during watch mode and in the file cache
+
+    Watch mode previously only tracked whether a directory entry existed, so replacing a symbolic link in place (e.g. swapping a `node_modules/pkg` directory link between two package versions without changing its name) did not trigger a rebuild. The modification key used by esbuild's internal file-content cache is also derived from `stat`, which follows symbolic links, so a repointed link whose new target had the same size and modification time could return stale contents. Symbolic links now record their own metadata in addition to their target's metadata, and watch mode compares each observed link's resolved target. Repointing a link therefore only invalidates the affected paths, while unchanged links and regular files keep producing stable results.
+
 * Allow `es2026` as a target in `tsconfig.json`
 
     TypeScript is [adding `es2026`](https://github.com/microsoft/TypeScript/issues/63704) as a compilation target, so esbuild now supports this in the `target` field of `tsconfig.json` files, such as in the following configuration file:

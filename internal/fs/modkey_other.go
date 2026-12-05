@@ -27,9 +27,23 @@ func modKey(path string) (ModKey, error) {
 		return ModKey{}, modKeyUnusable
 	}
 
-	return ModKey{
+	result := ModKey{
 		size:      info.Size(),
 		mtime_sec: mtime.Unix(),
 		mode:      uint32(info.Mode()),
-	}, nil
+	}
+
+	// The "os.Stat" call above follows symbolic links, so its metadata
+	// describes the link target. If this path is itself a symlink, also record
+	// the link's own metadata from "os.Lstat". On these platforms the portable
+	// ModKey has no target inode, so without this repointing a link at a
+	// different target with the same size and modification time would produce
+	// an identical key and stale cached contents.
+	if linkInfo, err := os.Lstat(path); err == nil && linkInfo.Mode()&os.ModeSymlink != 0 {
+		result.symlink = true
+		result.symlinkMode = uint32(linkInfo.Mode())
+		result.symlinkMtime = linkInfo.ModTime().Unix()
+	}
+
+	return result, nil
 }

@@ -27,6 +27,12 @@ type Entry struct {
 	mutex    sync.Mutex
 	kind     EntryKind
 	needStat bool
+
+	// When non-nil, watch-mode tracking for the directory that produced this
+	// entry. The entry records its resolved symbolic-link target here once its
+	// metadata is observed, so a later repoint of a same-named link is noticed.
+	watch    *accessedEntries
+	watchKey string
 }
 
 func (e *Entry) Kind(fs FS) EntryKind {
@@ -35,6 +41,7 @@ func (e *Entry) Kind(fs FS) EntryKind {
 	if e.needStat {
 		e.needStat = false
 		e.symlink, e.kind = fs.kind(e.dir, e.base)
+		e.recordSymlinkForWatch()
 	}
 	return e.kind
 }
@@ -45,12 +52,36 @@ func (e *Entry) Symlink(fs FS) string {
 	if e.needStat {
 		e.needStat = false
 		e.symlink, e.kind = fs.kind(e.dir, e.base)
+		e.recordSymlinkForWatch()
 	}
 	return e.symlink
 }
 
+// recordSymlinkForWatch stores the resolved target of this entry for watch
+// mode. Callers must hold "e.mutex", which also guards the "watch" and
+// "watchKey" fields; only the target map is guarded by the watch mutex. The
+// target is the empty string for an entry that turned out not to be a symbolic
+// link.
+func (e *Entry) recordSymlinkForWatch() {
+	if watch := e.watch; watch != nil {
+		watch.mutex.Lock()
+		watch.symlinkTargets[e.watchKey] = e.symlink
+		watch.mutex.Unlock()
+	}
+}
+
 type accessedEntries struct {
 	wasPresent map[string]bool
+
+	// This records the resolved target of any symbolic link whose metadata was
+	// observed during the build. It is needed because "wasPresent" only tracks
+	// whether an entry name exists, but a symbolic link can be repointed at a
+	// different target while keeping the same name (and so the same presence).
+	// Without this, replacing e.g. a "node_modules/pkg" directory link would not
+	// invalidate the build even though every path resolved through it now refers
+	// to different files. The key is the lower-cased entry name and the value is
+	// the link target, or the empty string for an entry that is not a symlink.
+	symlinkTargets map[string]string
 
 	// If this is nil, "SortedKeys()" was not accessed. This means we should
 	// check for whether this directory has changed or not by seeing if any of
@@ -99,6 +130,16 @@ func (entries DirEntries) Get(query string) (*Entry, *DifferentCase) {
 			accessed.mutex.Lock()
 			accessed.wasPresent[key] = entry != nil
 			accessed.mutex.Unlock()
+			if entry != nil {
+				// Give the entry a back-reference so that when its metadata is
+				// observed (via "Kind" or "Symlink" above), it can record its
+				// resolved symbolic-link target. These fields are guarded by the
+				// entry's own mutex everywhere they are read or written.
+				entry.mutex.Lock()
+				entry.watch = accessed
+				entry.watchKey = key
+				entry.mutex.Unlock()
+			}
 		}
 
 		if entry != nil {
@@ -227,6 +268,18 @@ type ModKey struct {
 	mtime_nsec int64
 	mode       uint32
 	uid        uint32
+
+	// If the path is a symbolic link, this identifies the link itself rather
+	// than its target. It is needed because the fields above are derived from
+	// "stat" (which follows links), so repointing a link at a different target
+	// that happens to have the same size, modification time, and mode would
+	// otherwise produce an identical key even though the resolved contents have
+	// changed. This records the link's own (non-followed) metadata so that a
+	// changed symlink also changes the modification key.
+	symlink      bool
+	symlinkMtime int64
+	symlinkMode  uint32
+	symlinkInode uint64
 }
 
 // Some file systems have a time resolution of only a few seconds. If a mtime
