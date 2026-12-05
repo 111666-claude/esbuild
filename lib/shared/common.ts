@@ -459,6 +459,18 @@ export interface Refs {
   unref(): void
 }
 
+// Optional per-request controls added by the hardened protocol. Both fields
+// are optional so every existing caller keeps working unchanged.
+export interface StreamRequestControls {
+  // Assigns the request (and any traffic it generates, such as plugin
+  // callbacks) to a bounded stream. Omitted/zero means the legacy stream.
+  sid?: number
+
+  // When aborted, the request is canceled with an "abort" packet and the
+  // caller's promise rejects with an AbortError instead of a normal failure.
+  signal?: AbortSignalLike | null
+}
+
 export interface StreamService {
   buildOrContext(args: {
     callName: string,
@@ -467,7 +479,7 @@ export interface StreamService {
     isTTY: boolean,
     defaultWD: string,
     callback: (err: Error | null, res: types.BuildResult | types.BuildContext | null) => void,
-  }): void
+  } & StreamRequestControls): void
 
   transform(args: {
     callName: string,
@@ -477,7 +489,7 @@ export interface StreamService {
     isTTY: boolean,
     fs: StreamFS,
     callback: (err: Error | null, res: types.TransformResult | null) => void,
-  }): void
+  } & StreamRequestControls): void
 
   formatMessages(args: {
     callName: string,
@@ -485,7 +497,7 @@ export interface StreamService {
     messages: types.PartialMessage[],
     options: types.FormatMessagesOptions,
     callback: (err: Error | null, res: string[] | null) => void,
-  }): void
+  } & StreamRequestControls): void
 
   analyzeMetafile(args: {
     callName: string,
@@ -493,11 +505,55 @@ export interface StreamService {
     metafile: string,
     options: types.AnalyzeMetafileOptions | undefined,
     callback: (err: Error | null, res: string | null) => void,
-  }): void
+  } & StreamRequestControls): void
 }
 
 type CloseData = { didClose: boolean, reason: string }
 type RequestCallback = (id: number, request: any) => Promise<void> | void
+
+// Minimal structural shape of an abort signal so this code does not depend on
+// the DOM or node typings. A native AbortSignal satisfies it.
+export interface AbortSignalLike {
+  aborted: boolean
+  addEventListener(type: 'abort', listener: () => void): void
+  removeEventListener?(type: 'abort', listener: () => void): void
+}
+
+// Per-request state tracked on the host side of the channel. Every request
+// gets a transport id (used as its rid); the sid groups it onto a stream.
+interface RequestEntry {
+  rid: number
+  sid: number
+  settled: boolean
+  signal?: AbortSignalLike
+  onAbort?: () => void
+  callback: (error: string | null, response: protocol.Value | null, meta: ResponseMetaLocal) => void
+}
+
+interface ResponseMetaLocal {
+  aborted?: boolean
+  fatal?: boolean
+}
+
+// Internal options accepted by the channel's sendRequest implementation.
+interface SendRequestOptions {
+  sid?: number
+  signal?: AbortSignalLike | null
+}
+
+// Error name used for cancellation so callers can distinguish an intentional
+// abort (recoverable, safe to retry) from an ordinary failure.
+export const ABORT_ERROR_NAME = 'AbortError'
+
+export function isAbortError(err: any): boolean {
+  return !!err && err.name === ABORT_ERROR_NAME
+}
+
+function makeAbortError(): Error {
+  const err = new Error('The operation was aborted')
+  err.name = ABORT_ERROR_NAME
+  return err
+}
 
 // This can't use any promises in the main execution flow because it must work
 // for both sync and async code. There is an exception for plugin code because
@@ -505,7 +561,12 @@ type RequestCallback = (id: number, request: any) => Promise<void> | void
 export function createChannel(streamIn: StreamIn): StreamOut {
   const requestCallbacksByKey: { [key: number]: { [command: string]: RequestCallback } } = {}
   const closeData: CloseData = { didClose: false, reason: '' }
-  let responseCallbacks: { [id: number]: (error: string | null, response: protocol.Value) => void } = {}
+  // Pending requests keyed by their transport id. Entries hold the rid used
+  // for correlation and the settled flag used to reject late/duplicate
+  // responses. A Map (rather than a plain object) is safe because ids are
+  // numbers and can grow beyond 32-bit-safe object-key reasoning over a long
+  // process lifetime.
+  const responseCallbacks = new Map<number, RequestEntry>()
   let nextRequestID = 0
   let nextBuildKey = 0
 
@@ -541,28 +602,100 @@ export function createChannel(streamIn: StreamIn): StreamOut {
   }
 
   let afterClose = (error: Error | null) => {
-    // When the process is closed, fail all pending requests
+    // When the process is closed, fail all pending requests. Mark every entry
+    // settled first so a response already queued on the event loop can't
+    // double-fire a callback.
     closeData.didClose = true
     if (error) closeData.reason = ': ' + (error.message || error)
     const text = 'The service was stopped' + closeData.reason
-    for (let id in responseCallbacks) {
-      responseCallbacks[id](text, null)
-    }
-    responseCallbacks = {}
-  }
-
-  let sendRequest = <Req, Res>(refs: Refs | null, value: Req, callback: (error: string | null, response: Res | null) => void): void => {
-    if (closeData.didClose) return callback('The service is no longer running' + closeData.reason, null)
-    let id = nextRequestID++
-    responseCallbacks[id] = (error, response) => {
+    const pending = Array.from(responseCallbacks.values())
+    responseCallbacks.clear()
+    for (const entry of pending) {
+      entry.settled = true
       try {
-        callback(error, response as any)
-      } finally {
-        if (refs) refs.unref() // Do this after the callback so the callback can extend the lifetime if needed
+        entry.callback(text, null, {})
+      } catch {
+        // A callback throwing during teardown must not prevent the rest of
+        // the pending set from settling.
       }
     }
+  }
+
+  let sendRequest = <Req, Res>(
+    refs: Refs | null,
+    value: Req,
+    callback: (error: string | null, response: Res | null, meta: ResponseMetaLocal) => void,
+    options: SendRequestOptions = {},
+  ): void => {
+    if (closeData.didClose) return callback('The service is no longer running' + closeData.reason, null, {})
+    const id = nextRequestID++
+    const sid = typeof options.sid === 'number' ? options.sid : 0
+    const entry: RequestEntry = {
+      rid: id,
+      sid,
+      settled: false,
+      callback: (error, response, meta) => {
+        try {
+          callback(error, response as any, meta || {})
+        } finally {
+          if (refs) refs.unref() // Do this after the callback so the callback can extend the lifetime if needed
+        }
+      },
+    }
+
+    // Attach the correlation fields to the outgoing request map. New binaries
+    // consume them; old binaries ignore unknown map fields.
+    const envelope = value as any
+    envelope.rid = id
+    if (sid !== 0) envelope.sid = sid
+
+    // Detach an abort listener once a request settles so the signal does not
+    // keep this entry reachable for the lifetime of the signal.
+    const detachSignal = () => {
+      if (entry.signal && entry.onAbort && entry.signal.removeEventListener) {
+        entry.signal.removeEventListener('abort', entry.onAbort)
+      }
+    }
+
+    // Optional per-request cancellation. When the signal aborts, send an
+    // "abort" request and settle this entry locally with an AbortError. A
+    // later terminal response from the service is dropped because the entry
+    // is already settled.
+    if (options.signal) {
+      const signal = options.signal
+      entry.signal = signal
+      if (signal.aborted) {
+        streamIn.writeToStdin(protocol.encodePacket({
+          id: nextRequestID++,
+          isRequest: true,
+          value: { command: 'abort', rid: id, sid } as any,
+        }))
+        return callback(null, null, { aborted: true })
+      }
+      const onAbort = () => {
+        const existing = responseCallbacks.get(id)
+        if (!existing || existing.settled) return
+        existing.settled = true
+        responseCallbacks.delete(id)
+        detachSignal()
+        try {
+          streamIn.writeToStdin(protocol.encodePacket({
+            id: nextRequestID++,
+            isRequest: true,
+            value: { command: 'abort', rid: id, sid } as any,
+          }))
+        } catch {
+          // The service may already be gone; the close path settles the rest.
+        }
+        existing.callback(null, null, { aborted: true })
+      }
+      entry.onAbort = onAbort
+      signal.addEventListener('abort', onAbort)
+    }
+
+    responseCallbacks.set(id, entry)
     if (refs) refs.ref()
-    streamIn.writeToStdin(protocol.encodePacket({ id, isRequest: true, value: value as any }))
+    streamIn.writeToStdin(protocol.encodePacket({ id, isRequest: true, value: envelope }))
   }
 
   let sendResponse = (id: number, value: protocol.Value): void => {
@@ -632,14 +765,33 @@ export function createChannel(streamIn: StreamIn): StreamOut {
     }
 
     else {
-      let callback = responseCallbacks[packet.id]!
-      delete responseCallbacks[packet.id]
-      if (packet.value.error) callback(packet.value.error, {})
-      else callback(null, packet.value)
+      const entry = responseCallbacks.get(packet.id)
+
+      // Reject duplicate or late responses: an unknown id means the entry was
+      // already settled (e.g. an abort) or never existed. Never crash on it.
+      if (!entry || entry.settled) {
+        return
+      }
+      entry.settled = true
+      responseCallbacks.delete(packet.id)
+      if (entry.signal && entry.onAbort && entry.signal.removeEventListener) {
+        entry.signal.removeEventListener('abort', entry.onAbort)
+      }
+      const meta: ResponseMetaLocal = {
+        aborted: packet.value.aborted === true,
+        fatal: packet.value.fatal === true,
+      }
+      if (meta.aborted) {
+        entry.callback(null, null, meta)
+      } else if (packet.value.error) {
+        entry.callback(packet.value.error, {}, meta)
+      } else {
+        entry.callback(null, packet.value, meta)
+      }
     }
   }
 
-  let buildOrContext: StreamService['buildOrContext'] = ({ callName, refs, options, isTTY, defaultWD, callback }) => {
+  let buildOrContext: StreamService['buildOrContext'] = ({ callName, refs, options, isTTY, defaultWD, callback, signal, sid }) => {
     let refCount = 0
     const buildKey = nextBuildKey++
     const requestCallbacks: { [command: string]: RequestCallback } = {}
@@ -683,11 +835,13 @@ export function createChannel(streamIn: StreamIn): StreamOut {
           buildRefs.unref()
         }
       },
+      { signal: signal || null, sid },
     )
   }
 
-  let transform: StreamService['transform'] = ({ callName, refs, input, options, isTTY, fs, callback }) => {
+  let transform: StreamService['transform'] = ({ callName, refs, input, options, isTTY, fs, callback, signal, sid }) => {
     const details = createObjectStash()
+    const controls: SendRequestOptions = { signal: signal || null, sid }
 
     // Ideally the "transform()" API would be faster than calling "build()"
     // since it doesn't need to touch the file system. However, performance
@@ -721,7 +875,13 @@ export function createChannel(streamIn: StreamIn): StreamOut {
               : input,
         }
         if (mangleCache) request.mangleCache = mangleCache
-        sendRequest<protocol.TransformRequest, protocol.TransformResponse>(refs, request, (error, response) => {
+        sendRequest<protocol.TransformRequest, protocol.TransformResponse>(refs, request, (error, response, meta) => {
+          if (meta && meta.aborted) return callback(makeAbortError(), null)
+          if (meta && meta.fatal) {
+            const fatal = new Error(error || 'The service crashed')
+            fatal.name = 'FatalError'
+            return callback(fatal, null)
+          }
           if (error) return callback(new Error(error), null)
           let errors = replaceDetailsInMessages(response!.errors, details)
           let warnings = replaceDetailsInMessages(response!.warnings, details)
@@ -769,7 +929,7 @@ export function createChannel(streamIn: StreamIn): StreamOut {
           }
 
           next()
-        })
+        }, controls)
       } catch (e) {
         let flags: string[] = []
         try { pushLogFlags(flags, options, {}, isTTY, transformLogLevelDefault) } catch { }
@@ -844,7 +1004,12 @@ export function createChannel(streamIn: StreamIn): StreamOut {
 function buildOrContextImpl(
   callName: string,
   buildKey: number,
-  sendRequest: <Req, Res>(refs: Refs | null, value: Req, callback: (error: string | null, response: Res | null) => void) => void,
+  sendRequest: <Req, Res>(
+    refs: Refs | null,
+    value: Req,
+    callback: (error: string | null, response: Res | null, meta: ResponseMetaLocal) => void,
+    options?: SendRequestOptions,
+  ) => void,
   sendResponse: (id: number, value: protocol.Value) => void,
   refs: Refs,
   streamIn: StreamIn,
@@ -853,6 +1018,7 @@ function buildOrContextImpl(
   isTTY: boolean,
   defaultWD: string,
   callback: (err: Error | null, res: types.BuildResult | types.BuildContext | null) => void,
+  controls: SendRequestOptions = {},
 ): void {
   const details = createObjectStash()
   const isContext = callName === 'context'
@@ -988,7 +1154,13 @@ function buildOrContextImpl(
           })
         })
 
-    sendRequest<protocol.BuildRequest, protocol.BuildResponse>(refs, request, (error, response) => {
+    sendRequest<protocol.BuildRequest, protocol.BuildResponse>(refs, request, (error, response, meta) => {
+      if (meta && meta.aborted) return callback(makeAbortError(), null)
+      if (meta && meta.fatal) {
+        const fatal = new Error(error || 'The service crashed')
+        fatal.name = 'FatalError'
+        return callback(fatal, null)
+      }
       if (error) return callback(new Error(error), null)
       if (!isContext) {
         return buildResponseToResult(response!, (err, res) => {
@@ -1160,7 +1332,7 @@ function buildOrContextImpl(
       }
       refs.ref(); // Keep a reference until "dispose" is called
       callback(null, result)
-    })
+    }, controls)
   }
 }
 

@@ -63,7 +63,7 @@ func TestHandleBuildRequestReleasesActiveBuildAfterError(t *testing.T) {
 			}
 			test.modifyRequest(request)
 
-			encoded := service.handleBuildRequest(0, request)
+			encoded := service.handleBuildRequest(0, request, nil)
 			bytes, _, ok := readLengthPrefixedSlice(encoded)
 			if !ok {
 				t.Fatal("Invalid encoded response")

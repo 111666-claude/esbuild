@@ -261,6 +261,10 @@ let ensureServiceIsRunning = (): Service => {
     cwd: defaultWD,
   })
 
+  // Note: the meaningful backpressure isolation lives on the Go service's
+  // per-stream bounded *output* queues. The stdin direction is a single OS
+  // pipe whose writes are buffered by Node and read sequentially by the
+  // service, so a per-sid gate here cannot physically isolate streams.
   let { readFromStdout, afterClose, service } = common.createChannel({
     writeToStdin(bytes) {
       child.stdin.write(bytes, err => {

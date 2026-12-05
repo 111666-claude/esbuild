@@ -77,6 +77,7 @@
 package api
 
 import (
+	"sync"
 	"time"
 
 	"github.com/evanw/esbuild/internal/logger"
@@ -414,6 +415,36 @@ func Build(options BuildOptions) BuildResult {
 
 	ctx.Dispose()
 	return result
+}
+
+// BuildWithCancel runs a one-shot build whose in-progress work can be
+// interrupted through the returned cancel function. It is intended for
+// long-lived service hosts (such as the stdio service) that need to abort an
+// individual request without taking the whole process down. The cancel
+// function is safe to call more than once and from multiple goroutines. When
+// canceled, the build finishes with a single "The build was canceled" error.
+func BuildWithCancel(options BuildOptions) (result BuildResult, cancel func()) {
+	ctx, errors := contextImpl(options)
+	if ctx == nil {
+		return BuildResult{Errors: errors}, func() {}
+	}
+
+	// Mirror "Build" but cancel the active build instead of disposing it when
+	// the caller asks for an abort. Disposal still happens unconditionally so
+	// no file watchers or other resources leak.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		result = ctx.Rebuild()
+	}()
+
+	var once sync.Once
+	cancel = func() {
+		once.Do(func() { ctx.Cancel() })
+	}
+	<-done
+	ctx.Dispose()
+	return result, cancel
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -95,6 +95,36 @@ export interface CancelRequest {
   key: number
 }
 
+// New-protocol request correlation. Requests that carry an "rid" speak the
+// hardened protocol; requests without these fields still work against older
+// binaries and follow the legacy fire-and-forget behavior.
+export interface CorrelationIDs {
+  // Request correlation ID, unique within this side of the channel. Used to
+  // reject duplicate submissions and to suppress duplicate/late responses.
+  rid?: number
+
+  // Stream ID. Packets sharing a sid are charged to the same bounded send
+  // queue on the other end, so backpressure on one stream never blocks
+  // another. Zero (or omitted) means the legacy default stream.
+  sid?: number
+}
+
+export interface AbortRequest extends CorrelationIDs {
+  command: 'abort'
+  rid: number
+}
+
+// Marker fields that may appear on a response in the hardened protocol.
+export interface ResponseMetadata {
+  // True when this response belongs to a request that was aborted. The host
+  // uses this to surface a recoverable cancellation rather than a failure.
+  aborted?: boolean
+
+  // True when the service itself faulted while handling the request, as
+  // opposed to the request merely being invalid.
+  fatal?: boolean
+}
+
 export interface WatchRequest {
   command: 'watch'
   key: number
