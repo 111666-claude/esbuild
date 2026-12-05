@@ -111,6 +111,22 @@ func expectPrintedLowerMinify(t *testing.T, contents string, expected string, ex
 	})
 }
 
+func expectPrintedLowerWithAllPrefixes(t *testing.T, contents string, expected string, expectedLog string) {
+	t.Helper()
+	expectPrintedCommon(t, contents+" [lower, prefixed]", contents, expected, expectedLog, config.LoaderCSS, config.Options{
+		UnsupportedCSSFeatures: ^compat.CSSFeature(0),
+		CSSPrefixData: compat.CSSPrefixData(map[compat.Engine]compat.Semver{
+			compat.Chrome:  {Parts: []int{0}},
+			compat.Edge:    {Parts: []int{0}},
+			compat.Firefox: {Parts: []int{0}},
+			compat.IE:      {Parts: []int{0}},
+			compat.IOS:     {Parts: []int{0}},
+			compat.Opera:   {Parts: []int{0}},
+			compat.Safari:  {Parts: []int{0}},
+		}),
+	})
+}
+
 func TestSingleLineComment(t *testing.T) {
 	expectPrinted(t, "a, // a\nb // b\n{}", "a, // a b // b {\n}\n",
 		"<stdin>: WARNING: Comments in CSS use \"/* ... */\" instead of \"//\"\n"+
@@ -622,6 +638,44 @@ func TestColorFunctions(t *testing.T) {
 	expectPrintedLower(t, "a { color: lch(95.38 23.57 130.22 / 0.5) }", "a {\n  color: rgba(222, 250, 206, .5);\n}\n", "")
 	expectPrintedLower(t, "a { color: oklab(0.953 -0.045 0.046 / 0.5) }", "a {\n  color: rgba(222, 250, 206, .5);\n}\n", "")
 	expectPrintedLower(t, "a { color: oklch(0.953 0.064 134 / 0.5) }", "a {\n  color: rgba(222, 250, 206, .5);\n}\n", "")
+}
+
+func TestColorFallbackWithPrefixes(t *testing.T) {
+	// When a color cannot be lowered without clipping, a clipped fallback is
+	// inserted before the unclipped original. Both the clipped copy and the
+	// unclipped copy must get any applicable vendor prefixes, and the
+	// unclipped original must remain last so it wins in modern browsers.
+	expectPrintedLowerWithAllPrefixes(t, "a { text-emphasis-color: lab(200% 40 59.5) }",
+		"a {\n  -webkit-text-emphasis-color: #ffffff;\n  text-emphasis-color: #ffffff;\n  -webkit-text-emphasis-color: lab(200% 40 59.5);\n  text-emphasis-color: lab(200% 40 59.5);\n}\n", "")
+	expectPrintedLowerWithAllPrefixes(t, "a { before: 0; text-emphasis-color: lab(200% 40 59.5); after: 1 }",
+		"a {\n  before: 0;\n  -webkit-text-emphasis-color: #ffffff;\n  text-emphasis-color: #ffffff;\n  -webkit-text-emphasis-color: lab(200% 40 59.5);\n  text-emphasis-color: lab(200% 40 59.5);\n  after: 1;\n}\n", "")
+	expectPrintedLowerWithAllPrefixes(t, "a { text-decoration-color: lab(200% 40 59.5) }",
+		"a {\n  -webkit-text-decoration-color: #ffffff;\n  -moz-text-decoration-color: #ffffff;\n  text-decoration-color: #ffffff;\n  -webkit-text-decoration-color: lab(200% 40 59.5);\n  -moz-text-decoration-color: lab(200% 40 59.5);\n  text-decoration-color: lab(200% 40 59.5);\n}\n", "")
+
+	// Don't insert a fallback after a previous instance of the same property
+	expectPrintedLowerWithAllPrefixes(t, "a { text-emphasis-color: red; text-emphasis-color: lab(200% 40 59.5) }",
+		"a {\n  -webkit-text-emphasis-color: red;\n  text-emphasis-color: red;\n  -webkit-text-emphasis-color: lab(200% 40 59.5);\n  text-emphasis-color: lab(200% 40 59.5);\n}\n", "")
+
+	// The fallback must not be generated when color functions are supported
+	expectPrintedCommon(t, "a { text-emphasis-color: lab(200% 40 59.5) } [prefixed]",
+		"a { text-emphasis-color: lab(200% 40 59.5) }",
+		"a {\n  -webkit-text-emphasis-color: lab(200% 40 59.5);\n  text-emphasis-color: lab(200% 40 59.5);\n}\n", "", config.LoaderCSS, config.Options{
+			CSSPrefixData: compat.CSSPrefixData(map[compat.Engine]compat.Semver{
+				compat.Chrome: {Parts: []int{0}},
+			}),
+		})
+
+	// Check this inside a nested rule together with "calc()" reduction
+	expectPrintedCommon(t, "a { &:hover { text-emphasis-color: lab(200% 40 59.5); width: calc(1px + 2px) } } [lower, prefixed, minify]",
+		"a { &:hover { text-emphasis-color: lab(200% 40 59.5); width: calc(1px + 2px) } }",
+		"a:hover{-webkit-text-emphasis-color:#fff;text-emphasis-color:#fff;-webkit-text-emphasis-color:lab(200% 40 59.5);text-emphasis-color:lab(200% 40 59.5);width:3px}", "", config.LoaderCSS, config.Options{
+			UnsupportedCSSFeatures: ^compat.CSSFeature(0),
+			MinifyWhitespace:       true,
+			MinifySyntax:           true,
+			CSSPrefixData: compat.CSSPrefixData(map[compat.Engine]compat.Semver{
+				compat.Chrome: {Parts: []int{0}},
+			}),
+		})
 }
 
 func TestColorNames(t *testing.T) {

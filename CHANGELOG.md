@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Fix broken CSS color fallback when vendor prefixes are generated
+
+    When esbuild lowers a color that is outside of the sRGB gamut (such as `lab(200% 40 59.5)`) for an older target, it inserts a clipped fallback declaration before the original declaration. If the property also needed a vendor prefix (such as `-webkit-text-decoration-color`), the generated declarations were previously corrupted: a prefixed declaration derived from the not-yet-clipped value was left behind, and the original unclipped declaration was overwritten by the clipped copy. The clipped fallback and the unclipped original are now both generated correctly, each with their own vendor prefixes.
+
 * Allow `es2026` as a target in `tsconfig.json`
 
     TypeScript is [adding `es2026`](https://github.com/microsoft/TypeScript/issues/63704) as a compilation target, so esbuild now supports this in the `target` field of `tsconfig.json` files, such as in the following configuration file:
